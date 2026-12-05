@@ -173,6 +173,8 @@
     const n = w * h;
     const lum = new Uint8Array(n);
     const white = new Uint8Array(n); // darkest channel: high only where the pixel is white-ish
+    const bin = new Uint16Array(n); // colour, 16 levels per channel
+    const binCount = new Uint32Array(4096);
     const hist = new Uint32Array(256);
     let edgeSum = 0;
     let edgeCount = 0;
@@ -183,8 +185,11 @@
       lum[i] = l;
       hist[lum[i]]++;
       white[i] = Math.min(px[j], px[j + 1], px[j + 2]);
+      bin[i] = ((px[j] >> 4) << 8) | ((px[j + 1] >> 4) << 4) | (px[j + 2] >> 4);
       const x = i % w;
       const y = (i / w) | 0;
+      // ponytail: box colour comes from the centre half only (users drag around the text); off-centre boxes are missed.
+      if (Math.abs(x - w / 2) < w / 4 && Math.abs(y - h / 2) < h / 4) binCount[bin[i]]++;
       if (x < 2 || y < 2 || x >= w - 2 || y >= h - 2) {
         edgeSum += l;
         edgeCount++;
@@ -257,7 +262,40 @@
     const cut = brightCut(standsHist);
     const hat = stands.map((v) => (v && v >= cut ? 1 : 0));
 
-    return { gray, ink: draw(ink), edge: draw(edge), hat: draw(hat), geo: { sx, sy, scale, pad } };
+    // Caption box of any colour (red + black words on yellow): the most common colour mid-crop is the box
+    // and whatever it encloses is text, so neither text colour nor polarity matters. Also catches
+    // outlined captions, where the outline plays the box.
+    const boxBin = mainColor(binCount);
+    const box = bin.map((b) => (near(b, boxBin) ? 0 : 1));
+    dropBlobs(box, w, h, false);
+
+    return { gray, ink: draw(ink), edge: draw(edge), hat: draw(hat), box: draw(box), geo: { sx, sy, scale, pad } };
+  }
+
+  // Colour bins (16 levels per channel) one level apart or less, so a flat colour split across a bin edge stays one colour.
+  const near = (a, b) => Math.abs((a >> 8) - (b >> 8)) <= 1 && Math.abs(((a >> 4) & 15) - ((b >> 4) & 15)) <= 1 && Math.abs((a & 15) - (b & 15)) <= 1;
+
+  // Bin with the most pixels in it and its neighbours.
+  function mainColor(binCount) {
+    const ok = (v) => v >= 0 && v < 16;
+    let best = 0;
+    let most = -1;
+    for (let b = 0; b < 4096; b++) {
+      if (!binCount[b]) continue;
+      let s = 0;
+      for (let r = (b >> 8) - 1; r <= (b >> 8) + 1; r++) {
+        for (let g = ((b >> 4) & 15) - 1; g <= ((b >> 4) & 15) + 1; g++) {
+          for (let k = (b & 15) - 1; k <= (b & 15) + 1; k++) {
+            if (ok(r) && ok(g) && ok(k)) s += binCount[(r << 8) | (g << 4) | k];
+          }
+        }
+      }
+      if (s > most) {
+        most = s;
+        best = b;
+      }
+    }
+    return best;
   }
 
   // 3-class Otsu on the luminance histogram; returns the lower bound of the brightest class.

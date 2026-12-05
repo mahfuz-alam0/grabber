@@ -110,7 +110,7 @@ async function scan({ images, psm }) {
     preserve_interword_spaces: '1',
   });
   const passes = [];
-  for (const name of ['ink', 'edge', 'hat', 'gray']) {
+  for (const name of ['ink', 'edge', 'hat', 'box', 'gray']) {
     passes.push(await readWords(worker, images[name]).catch(() => []));
   }
   return { words: mergeWords(...passes) };
