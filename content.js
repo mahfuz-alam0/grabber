@@ -262,18 +262,51 @@
     const cut = brightCut(standsHist);
     const hat = stands.map((v) => (v && v >= cut ? 1 : 0));
 
-    // Caption box of any colour (red + black words on yellow): the most common colour mid-crop is the box
-    // and whatever it encloses is text, so neither text colour nor polarity matters. Also catches
-    // outlined captions, where the outline plays the box.
-    const boxBin = mainColor(binCount);
+    // Caption box of any colour (red + black words on yellow): of the common colours mid-crop, the one
+    // forming the largest single area is the box and whatever it encloses is text, so neither text
+    // colour nor polarity matters. Also catches outlined captions, where the outline plays the box.
+    const boxBin = largestArea(bin, binCount, w, h);
     const box = bin.map((b) => (near(b, boxBin) ? 0 : 1));
-    dropBlobs(box, w, h, false);
+    const boxes = flipBoxes(box, bin, w, h, Math.ceil(scale) + 2).map((b) => ({ x0: b.x0 + pad, y0: b.y0 + pad, x1: b.x1 + pad, y1: b.y1 + pad }));
 
-    return { gray, ink: draw(ink), edge: draw(edge), hat: draw(hat), box: draw(box), geo: { sx, sy, scale, pad } };
+    return { gray, ink: draw(ink), edge: draw(edge), hat: draw(hat), box: draw(box), boxes, geo: { sx, sy, scale, pad } };
   }
 
   // Colour bins (16 levels per channel) one level apart or less, so a flat colour split across a bin edge stays one colour.
   const near = (a, b) => Math.abs((a >> 8) - (b >> 8)) <= 1 && Math.abs(((a >> 4) & 15) - ((b >> 4) & 15)) <= 1 && Math.abs((a & 15) - (b & 15)) <= 1;
+
+  // Of the three most common colours, the one with the largest connected area. Bold text can outnumber
+  // its background in a tight crop, but its letters are separate pieces.
+  function largestArea(bin, binCount, w, h) {
+    const counts = binCount.slice();
+    const q = new Int32Array(w * h);
+    let best = 0;
+    let most = -1;
+    for (let k = 0; k < 3 && counts.some(Boolean); k++) {
+      const c = mainColor(counts);
+      for (let b = 0; b < 4096; b++) if (near(b, c)) counts[b] = 0;
+      const free = bin.map((b) => (near(b, c) ? 1 : 0));
+      for (let s = 0; s < w * h; s++) {
+        if (!free[s]) continue;
+        free[s] = 0;
+        q[0] = s;
+        let qe = 1;
+        for (let head = 0; head < qe; head++) {
+          const i = q[head];
+          const x = i % w;
+          if (x > 0 && free[i - 1]) free[(q[qe++] = i - 1)] = 0;
+          if (x < w - 1 && free[i + 1]) free[(q[qe++] = i + 1)] = 0;
+          if (i >= w && free[i - w]) free[(q[qe++] = i - w)] = 0;
+          if (i + w < w * h && free[i + w]) free[(q[qe++] = i + w)] = 0;
+        }
+        if (qe > most) {
+          most = qe;
+          best = c;
+        }
+      }
+    }
+    return best;
+  }
 
   // Bin with the most pixels in it and its neighbours.
   function mainColor(binCount) {
@@ -296,6 +329,140 @@
       }
     }
     return best;
+  }
+
+  // A box inside the crop (a highlighted word in a caption line) is one solid blob of the `box` mask
+  // with its text cut out, which OCR cannot read. Turn each such box inside out: within it, ink is
+  // whatever is nearer the text colour inside it than the box colour, so its text reads whatever its
+  // colour or polarity. The box is the largest single-colour piece of a blob, far bigger than the
+  // median blob (a letter; blobs under 1% of the largest are specks); its shape is the span of every
+  // row and column between its outermost pixels, so text touching its edge stays inside. That shape
+  // must be near a rectangle, mostly box colour, not empty, and its text mostly enclosed by box colour
+  // (a letter's notches are open to the outside). Ink within `rim` pixels outside a box is its
+  // anti-aliased edge and is cleared, and so is the rest of its blob (its border) except parts in the
+  // colour of the text outside the boxes (a full stop or letters touching the box). Blobs touching the
+  // crop edge are dropped before box insides are written, so a box clipped by a tight crop still
+  // reads. Returns the boxes.
+  function flipBoxes(m, bin, w, h, rim) {
+    // Pixels 4-connected to s that pass `ok`, tagged in `seen`.
+    const grow = (s, ok, seen, tag) => {
+      const px = [s];
+      seen[s] = tag;
+      for (let n = 0; n < px.length; n++) {
+        const i = px[n];
+        const x = i % w;
+        for (const j of [x > 0 ? i - 1 : -1, x < w - 1 ? i + 1 : -1, i - w, i + w]) {
+          if (j >= 0 && j < w * h && seen[j] !== tag && ok(j)) {
+            seen[j] = tag;
+            px.push(j);
+          }
+        }
+      }
+      return px;
+    };
+    const rgb = (b) => [b >> 8, (b >> 4) & 15, b & 15];
+    const dist = (a, b) => Math.hypot(...rgb(a).map((v, i) => v - rgb(b)[i]));
+    const id = new Int32Array(w * h).fill(-1);
+    const blobs = [];
+    for (let s = 0; s < w * h; s++) if (m[s] && id[s] < 0) blobs.push(grow(s, (j) => m[j], id, blobs.length));
+    const largest = blobs.reduce((n, b) => Math.max(n, b.length), 0);
+    const areas = blobs.map((b) => b.length).filter((a) => a >= Math.max(30, largest / 100)).sort((a, b) => a - b);
+    const med = areas[areas.length >> 1] ?? Infinity;
+    const piece = new Int32Array(w * h).fill(-1);
+    const reach = new Int32Array(w * h).fill(-1);
+    const boxes = [];
+    blobs.forEach((blob, k) => {
+      if (blob.length < 3 * med) return;
+      const counts = new Uint32Array(4096);
+      for (const i of blob) counts[bin[i]]++;
+      const color = mainColor(counts);
+      let core = [];
+      for (const s of blob) {
+        if (piece[s] === k || !near(bin[s], color)) continue;
+        const p = grow(s, (j) => id[j] === k && near(bin[j], color), piece, k);
+        if (p.length > core.length) core = p;
+      }
+      if (core.length < 3 * med) return;
+      let [x0, y0, x1, y1] = [w, h, 0, 0];
+      for (const i of core) {
+        x0 = Math.min(x0, i % w);
+        x1 = Math.max(x1, i % w);
+        y0 = Math.min(y0, (i / w) | 0);
+        y1 = Math.max(y1, (i / w) | 0);
+      }
+      const rowLo = new Int32Array(y1 - y0 + 1).fill(w);
+      const rowHi = new Int32Array(y1 - y0 + 1).fill(-1);
+      const colLo = new Int32Array(x1 - x0 + 1).fill(h);
+      const colHi = new Int32Array(x1 - x0 + 1).fill(-1);
+      for (const i of core) {
+        const x = i % w;
+        const y = (i / w) | 0;
+        rowLo[y - y0] = Math.min(rowLo[y - y0], x);
+        rowHi[y - y0] = Math.max(rowHi[y - y0], x);
+        colLo[x - x0] = Math.min(colLo[x - x0], y);
+        colHi[x - x0] = Math.max(colHi[x - x0], y);
+      }
+      const inside = (x, y) =>
+        x >= x0 && x <= x1 && y >= y0 && y <= y1 && ((x >= rowLo[y - y0] && x <= rowHi[y - y0]) || (y >= colLo[x - x0] && y <= colHi[x - x0]));
+      // What the bbox border reaches without crossing box colour is not enclosed. A side cut by the
+      // crop edge is not the box's own edge, so nothing enters from there.
+      const open = (j) => inside(j % w, (j / w) | 0) && !near(bin[j], color);
+      const enter = (x, y) => reach[y * w + x] !== k && open(y * w + x) && grow(y * w + x, open, reach, k);
+      for (let x = x0; x <= x1; x++) {
+        if (y0 > 0) enter(x, y0);
+        if (y1 < h - 1) enter(x, y1);
+      }
+      for (let y = y0; y <= y1; y++) {
+        if (x0 > 0) enter(x0, y);
+        if (x1 < w - 1) enter(x1, y);
+      }
+      let filled = 0;
+      let flat = 0;
+      let enclosed = 0;
+      const inkCounts = new Uint32Array(4096);
+      for (let y = y0; y <= y1; y++) {
+        for (let x = x0; x <= x1; x++) {
+          if (!inside(x, y)) continue;
+          filled++;
+          if (near(bin[y * w + x], color)) flat++;
+          else {
+            inkCounts[bin[y * w + x]]++;
+            if (reach[y * w + x] !== k) enclosed++;
+          }
+        }
+      }
+      const ink = filled - flat;
+      if (filled < 0.85 * (x1 - x0 + 1) * (y1 - y0 + 1) || flat < 0.35 * filled || ink < 0.08 * filled || enclosed < 0.4 * ink) return;
+      boxes.push({ blob, color, ink: mainColor(inkCounts), inside, x0, y0, x1, y1 });
+    });
+    if (!boxes.length) {
+      dropBlobs(m, w, h, false);
+      return boxes;
+    }
+    // The text colour is the main colour of the mask away from the boxes (a fifth of a box's height
+    // clears its border).
+    const textCounts = new Uint32Array(4096);
+    for (let i = 0; i < w * h; i++) {
+      const x = i % w;
+      const y = (i / w) | 0;
+      const by = (b) => Math.max(b.x0 - x, x - b.x1, b.y0 - y, y - b.y1) <= Math.max(rim, (b.y1 - b.y0) / 5);
+      if (m[i] && !boxes.some(by)) textCounts[bin[i]]++;
+    }
+    const text = textCounts.some(Boolean) ? mainColor(textCounts) : -1;
+    for (const b of boxes) {
+      for (let y = Math.max(0, b.y0 - rim); y <= Math.min(h - 1, b.y1 + rim); y++) {
+        for (let x = Math.max(0, b.x0 - rim); x <= Math.min(w - 1, b.x1 + rim); x++) if (!b.inside(x, y)) m[y * w + x] = 0;
+      }
+      for (const i of b.blob) if (!b.inside(i % w, (i / w) | 0) && !(text >= 0 && near(bin[i], text))) m[i] = 0;
+    }
+    dropBlobs(m, w, h, false);
+    for (const b of boxes) {
+      const cut = dist(b.ink, b.color) / 2;
+      for (let y = b.y0; y <= b.y1; y++) {
+        for (let x = b.x0; x <= b.x1; x++) if (b.inside(x, y)) m[y * w + x] = dist(bin[y * w + x], b.color) > cut ? 1 : 0;
+      }
+    }
+    return boxes;
   }
 
   // 3-class Otsu on the luminance histogram; returns the lower bound of the brightest class.
@@ -624,14 +791,15 @@
       node.style.height = r.b - r.t + 'px';
     };
 
-    // Flat list of characters in reading order, with a space between words and a newline between
+    // Flat list of characters in reading order, with a space between words (none before closing
+    // punctuation, which OCR splits off a word when a highlight box pads it) and a newline between
     // lines. A selection is a caret range [a, b) over it, so it can start and end between any letters.
     const buildGlyphs = () => {
       glyphs = [];
       lines.forEach((line, li) => {
         line.gs = glyphs.length;
         line.words.forEach((w, wi) => {
-          if (wi) glyphs.push({ ch: ' ', x0: line.words[wi - 1].x1, x1: w.x0 });
+          if (wi && !/^[.,!?:;…)\]}]+$/u.test(w.t)) glyphs.push({ ch: ' ', x0: line.words[wi - 1].x1, x1: w.x0 });
           const chars = Array.from(w.t);
           const b = w.b?.length === chars.length + 1 ? w.b : chars.map((_, k) => w.x0 + ((w.x1 - w.x0) * k) / chars.length).concat(w.x1);
           w.gs = glyphs.length;
@@ -784,8 +952,8 @@
 
     // ---- scanning ----
     const scan = async (rect, psm) => {
-      const { geo, ...images } = prepare(bmp, rect);
-      const res = await chrome.runtime.sendMessage({ target: 'background', type: 'scan', images, psm });
+      const { geo, boxes, ...images } = prepare(bmp, rect);
+      const res = await chrome.runtime.sendMessage({ target: 'background', type: 'scan', images, boxes, psm });
       if (!res || res.error) throw new Error(res?.error || 'No response');
       const back = (v, o) => o + (v - geo.pad) / geo.scale;
       return res.words.map((w) => ({ t: w.t, b: w.b.map((x) => back(x, geo.sx)), x0: back(w.x0, geo.sx), y0: back(w.y0, geo.sy), x1: back(w.x1, geo.sx), y1: back(w.y1, geo.sy) }));
